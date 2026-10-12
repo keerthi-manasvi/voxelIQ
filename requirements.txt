@@ -1,0 +1,15 @@
+numpy
+scipy
+pillow
+torch
+torchvision
+torchaudio
+transformers
+safetensors
+huggingface_hub
+trimesh
+pyliblzfse
+tqdm
+rich
+typer
+PyYAML
