@@ -1,7 +1,9 @@
 venv/
 __pycache__/
 out_room1/
+out_room2/
 test_frame*/
 *.npz
 *.jpg
 *.r3d
+file1.zip

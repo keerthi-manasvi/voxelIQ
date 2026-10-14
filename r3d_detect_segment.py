@@ -8,15 +8,19 @@ lifted into the 3D world-space point clouds produced by r3d_preprocess.py.
 
 Per keyframe:
     1. Grounding DINO detects boxes for the requested classes.
-    2. Labels are normalised to the class list; empty/unmatched labels, tiny
-       boxes and duplicates are dropped (permissive per-class NMS, so nested
-       objects such as a pillow on a bed survive).
+    2. Labels are normalised to the class list (strict fuzzy cutoff);
+       empty/unmatched labels, tiny boxes and duplicates are dropped
+       (permissive per-class NMS, so nested objects such as a pillow on a bed
+       survive).
     3. SAM 2 turns each box into a mask (box prompt only).
-    4. Mask pixels are lifted to 3D by projecting the frame's world points
-       into the RGB image.
-    5. A KD-tree overlap filter removes same-label duplicates within the frame.
-    6. Surviving instances get a batched, L2-normalised CLIP embedding.
-    7. Instance ``.npz`` files and ``manifest.jsonl`` lines are written
+    4. The mask is eroded, then lifted to 3D by projecting the frame's world
+       points into the RGB image.
+    5. Mask-bleed guardrails: only the largest spatially connected 3D
+       component is kept, and instances larger than their per-label extent
+       cap are rejected.
+    6. A KD-tree overlap filter removes same-label duplicates within the frame.
+    7. Surviving instances get a batched, L2-normalised CLIP embedding.
+    8. Instance ``.npz`` files and ``manifest.jsonl`` lines are written
        incrementally and fsync'd, so the run is resumable.
 """
 
@@ -40,6 +44,9 @@ import numpy as np
 import torch
 import torchvision.ops as ops
 from PIL import Image
+from scipy.ndimage import binary_erosion
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 torch.set_num_threads(2)
@@ -59,7 +66,7 @@ class Instance:
     label: str
     score: float
     box: np.ndarray  # (4,) xyxy, RGB pixel coordinates
-    mask: np.ndarray  # (H, W) bool, RGB resolution
+    mask: np.ndarray  # (H, W) bool, RGB resolution (original, un-eroded)
     points: np.ndarray  # (M, 3) world coordinates
     colors: np.ndarray  # (M, 3) uint8
     embedding: Optional[np.ndarray] = None  # (D,) float32, L2-normalised
@@ -142,11 +149,13 @@ def build_dino_prompt(classes: List[str]) -> str:
     return " . ".join(c.strip().lower() for c in classes if c.strip()) + " ."
 
 
-def normalize_label(label: str, classes: List[str]) -> Optional[str]:
+def normalize_label(label: str, classes: List[str], cutoff: float = 0.8) -> Optional[str]:
     """Map a DINO label onto the user's class list.
 
-    Returns None for empty labels or labels that match no class, so callers
-    can drop them.
+    Substring matches win; otherwise a fuzzy match at ``cutoff`` (strict by
+    default, so a stray label is dropped rather than mislabelled). Returns
+    None for empty labels or labels that match no class, so callers can drop
+    them.
     """
     label_l = label.strip().lower()
     if not label_l:
@@ -156,7 +165,7 @@ def normalize_label(label: str, classes: List[str]) -> Optional[str]:
         if c_l and (label_l in c_l or c_l in label_l):
             return c
     lowered = [c.strip().lower() for c in classes]
-    match = difflib.get_close_matches(label_l, lowered, n=1, cutoff=0.4)
+    match = difflib.get_close_matches(label_l, lowered, n=1, cutoff=cutoff)
     return classes[lowered.index(match[0])] if match else None
 
 
@@ -164,7 +173,7 @@ def normalize_label(label: str, classes: List[str]) -> Optional[str]:
 def detect_boxes_dino(
     models: Dict[str, Any], rgb: Image.Image, prompt: str, classes: List[str],
     device: str, box_threshold: float, text_threshold: float,
-    nms_iou: float, max_detections: int,
+    nms_iou: float, max_detections: int, label_cutoff: float = 0.8,
 ) -> Tuple[np.ndarray, List[str], np.ndarray]:
     """Run Grounding DINO and clean up its detections.
 
@@ -192,7 +201,7 @@ def detect_boxes_dino(
     raw_labels = results.get("text_labels", results.get("labels", []))
     raw_labels = [str(l) for l in raw_labels]
 
-    labels = [normalize_label(l, classes) for l in raw_labels]
+    labels = [normalize_label(l, classes, label_cutoff) for l in raw_labels]
     wh = boxes[:, 2:] - boxes[:, :2]
     keep = np.array(
         [l is not None and bool((s >= MIN_BOX_SIDE_PX).all()) for l, s in zip(labels, wh)],
@@ -261,6 +270,24 @@ def lift_instance_points(
     candidate = in_bounds.copy()
     candidate[in_bounds] &= mask[uv[in_bounds, 1], uv[in_bounds, 0]]
     return points_world[candidate], colors[candidate]
+
+
+def clean_instance(
+    points: np.ndarray, colors: np.ndarray, link_radius: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Keep only the largest spatially connected component.
+
+    Mask edges often capture background depth pixels (one depth pixel spans
+    several RGB pixels). Those points sit far from the object in 3D, so they
+    form separate components and are dropped here.
+    """
+    if len(points) < 2:
+        return points, colors
+    pairs = cKDTree(points).query_pairs(link_radius, output_type="ndarray")
+    graph = coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(len(points),) * 2)
+    _, comp = connected_components(graph, directed=False)
+    keep = comp == np.bincount(comp).argmax()
+    return points[keep], colors[keep]
 
 
 def filter_instances_3d(
@@ -357,7 +384,7 @@ def process_frame(
     boxes, labels, scores = detect_boxes_dino(
         models, rgb, prompt, config["classes"], config["device"],
         config["box_threshold"], config["text_threshold"],
-        config["nms_iou"], config["max_detections"],
+        config["nms_iou"], config["max_detections"], config["label_cutoff"],
     )
     if len(boxes) == 0:
         return []
@@ -365,9 +392,18 @@ def process_frame(
 
     instances: List[Instance] = []
     for box, label, score, mask in zip(boxes, labels, scores, masks):
-        pts, cols = lift_instance_points(points_world, colors, uv, in_bounds, mask)
-        if len(pts) >= config["min_points_per_instance"]:
-            instances.append(Instance(label, float(score), box, mask, pts, cols))
+        # Erode only the copy used for lifting; the saved mask stays original.
+        # (iterations=0 would mean "until stable" in scipy, hence the guard.)
+        lift_mask = binary_erosion(mask, iterations=config["erode_px"]) if config["erode_px"] > 0 else mask
+        pts, cols = lift_instance_points(points_world, colors, uv, in_bounds, lift_mask)
+        pts, cols = clean_instance(pts, cols, config["link_radius"])
+        if len(pts) < config["min_points_per_instance"]:
+            continue
+        if np.ptp(pts, axis=0).max() > config["extent_caps"].get(label, config["max_extent"]):
+            logger.debug("frame %d: dropped oversized %r (extent %.2f m)",
+                         frame_idx, label, np.ptp(pts, axis=0).max())
+            continue
+        instances.append(Instance(label, float(score), box, mask, pts, cols))
 
     instances = filter_instances_3d(instances, config["dedup_radius"], config["dedup_overlap"])
     if not instances:
@@ -463,6 +499,14 @@ def unit_float(value: str) -> float:
     return x
 
 
+def extent_caps(value: str) -> Dict[str, float]:
+    """argparse type: ``'mug=0.25,pillow=0.9'`` -> ``{'mug': 0.25, 'pillow': 0.9}``."""
+    try:
+        return {k.strip(): float(v) for k, v in (kv.split("=") for kv in value.split(",") if kv.strip())}
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected 'label=metres,label=metres', got {value!r}")
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--frames-dir", dest="frames_dir", required=True,
@@ -474,10 +518,21 @@ def parse_args() -> argparse.Namespace:
                    help="Comma-separated class names, e.g. 'mug,office chair,microwave'")
     p.add_argument("--box-threshold", dest="box_threshold", type=unit_float, default=0.35)
     p.add_argument("--text-threshold", dest="text_threshold", type=unit_float, default=0.25)
+    p.add_argument("--label-cutoff", dest="label_cutoff", type=unit_float, default=0.8,
+                   help="difflib cutoff for fuzzy label matching (higher = stricter)")
     p.add_argument("--nms-iou", dest="nms_iou", type=unit_float, default=0.85,
                    help="per-class 2D NMS IoU; high keeps nested objects")
     p.add_argument("--max-detections", dest="max_detections", type=int, default=40)
     p.add_argument("--min-points-per-instance", dest="min_points_per_instance", type=int, default=25)
+    p.add_argument("--erode-px", dest="erode_px", type=int, default=4,
+                   help="mask erosion (RGB px) before 3D lift; 0 disables")
+    p.add_argument("--link-radius", dest="link_radius", type=float, default=0.05,
+                   help="metres; points farther apart than this belong to different components")
+    p.add_argument("--max-extent", dest="max_extent", type=float, default=3.0,
+                   help="default max object extent in metres (any axis)")
+    p.add_argument("--extent-caps", dest="extent_caps", type=extent_caps, default="",
+                   help="per-label extent caps in metres, e.g. 'mug=0.25,pillow=0.9' "
+                        "(names must match --classes exactly)")
     p.add_argument("--dedup-radius", dest="dedup_radius", type=float, default=0.03,
                    help="3D duplicate radius in metres")
     p.add_argument("--dedup-overlap", dest="dedup_overlap", type=unit_float, default=0.8,
@@ -496,6 +551,10 @@ def main() -> int:
     config["classes"] = [c.strip() for c in config["classes"].split(",") if c.strip()]
     if not config["classes"]:
         print("error: --classes is empty", file=sys.stderr)
+        return 2
+    unknown = set(config["extent_caps"]) - set(config["classes"])
+    if unknown:
+        print(f"error: --extent-caps names not in --classes: {sorted(unknown)}", file=sys.stderr)
         return 2
     Path(config["output_dir"]).mkdir(parents=True, exist_ok=True)
     logging.basicConfig(

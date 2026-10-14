@@ -13,3 +13,4 @@ tqdm
 rich
 typer
 PyYAML
+open3d
